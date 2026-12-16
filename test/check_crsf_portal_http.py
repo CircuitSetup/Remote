@@ -47,7 +47,7 @@ enum class ELRSOperationState{Queued,Complete};
 struct Status{uint32_t id;ELRSOperationState state;};
 struct ELRSParameterValue{uint32_t descriptorHash=0;ELRSParameterValue(uint32_t,int32_t){}};
 uint32_t now=0,completeAt=0;unsigned serviceCalls=0,starts=0,pauses=0;int response=0;uint32_t responseId=0;
-struct Config{Status s;bool active=false;const Status&status(){return s;}bool busy(){return active;}bool start(uint32_t id){starts++;s={id,ELRSOperationState::Queued};active=true;return true;}bool discover(uint32_t id){return start(id);}bool readRadioStatus(uint32_t id){return start(id);}bool read(uint32_t,uint32_t,uint32_t,uint32_t id){return start(id);}bool write(uint32_t,uint32_t,uint32_t,ELRSParameterValue,ELRSParameterValue,uint32_t id){return start(id);}bool command(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t id){return start(id);}bool selectModel(uint32_t,uint32_t,uint32_t id){return start(id);}bool assignReceiver(uint32_t,uint32_t,uint32_t,uint32_t id){return start(id);}};
+struct Config{Status s;bool active=false;const Status&status(){return s;}bool busy(){return active;}bool start(uint32_t id){starts++;s={id,ELRSOperationState::Queued};active=true;return true;}bool discover(uint32_t id){return start(id);}bool readRadioStatus(uint32_t id){return start(id);}bool read(uint32_t,uint32_t,uint32_t,uint32_t id){return start(id);}bool write(uint32_t,uint32_t,uint32_t,ELRSParameterValue,ELRSParameterValue,uint32_t id){return start(id);}bool command(uint32_t,uint32_t,uint32_t,uint32_t,uint32_t id,uint32_t){return start(id);}bool selectModel(uint32_t,uint32_t,uint32_t id){return start(id);}bool assignReceiver(uint32_t,uint32_t,uint32_t,uint32_t id){return start(id);}};
 struct Mode{Config c;Config&deviceConfig(){return c;}void pauseModulePreferenceApply(){pauses++;}}elrsMode;
 bool opModeCRSF=true,remotePortalUploading=false,remotePortalPreferenceModel=false;uint32_t remotePortalOperationId=1,remotePortalPreferenceId=0;
 uint32_t millis(){return now;}void delay(unsigned n){now+=n;}
@@ -65,6 +65,7 @@ int main(){
  reset("read","1");completeAt=UINT32_MAX;remotePortalAction();assert(response==202&&responseId==elrsMode.c.s.id&&elrsMode.c.busy()&&now==350&&serviceCalls>=350);auto id=responseId;completeAt=now;remotePortalService();remotePortalOperation();assert(response==200&&responseId==id&&!elrsMode.c.busy());
  reset("read");completeAt=0;remotePortalAction();assert(response==202&&serviceCalls==0&&starts==1);
  reset("write");remotePortalAction();assert(response==202&&serviceCalls==0&&starts==1&&pauses==1);
+ for(const char*action:{"command","write"}){reset(action);server.args["status"]="1";server.args["hash"]="0";remotePortalAction();assert(response==400&&starts==0);}
  for(const char*bad:{"0","2","-1","","true"}){reset("read",bad);remotePortalAction();assert(response==400&&starts==0&&serviceCalls==0);}
  for(const char*action:{"write","command","model","assign","discover","maintenance"}){reset(action,"1");remotePortalAction();assert(response==400&&starts==0&&pauses==0);}
  now=UINT32_MAX-100;reset("read","1");now=UINT32_MAX-100;completeAt=UINT32_MAX;auto start=now;remotePortalAction();assert(response==202&&(uint32_t)(now-start)==350);

@@ -223,7 +223,7 @@ class RadioClient:
                              expected=param["value"], value=desired)
         observed = result.get("parameter")
         if (not isinstance(observed, dict) or observed.get("device") != param["device"] or
-                observed.get("field") != param["field"] or
+                not _same_write_field(param, observed) or
                 type(observed.get("value")) is not int or observed["value"] != desired):
             raise OperationOutcomeUnknown("write completed without a matching readback")
         return observed
@@ -323,24 +323,25 @@ def _selector_choices(selector):
     return selections
 
 
-def _write_selector(client, address, field, desired):
+def _write_selector(client, device, selector, desired):
+    address = device["address"]
     response = client.status()
     raw = _find_device(response, address)
     if raw is None:
         raise ValueError(f"device 0x{address:02x} disappeared")
     meta = _metadata(raw)
     _assert_selector_safety(response)
-    param = client.read_parameter(address, field, meta["generation"])
-    if not param.get("writable") or param.get("hidden"):
+    if not _same_target(device, meta):
+        raise ValueError("receiver changed before output selection")
+    param = client.read_parameter(address, selector["field"], meta["generation"])
+    if (not param.get("writable") or param.get("hidden") or
+            _context_fingerprint(param) != _context_fingerprint(selector)):
         raise ValueError("Output Ch is not an available writable selection")
     if type(desired) is not int or desired not in dict(_selector_choices(param)):
         raise ValueError("Output Ch value is outside the advertised output choices")
     if param["value"] == desired:
         return param
-    observed = client.write_parameter(param, meta["generation"], desired)
-    if observed.get("value") != desired:
-        raise ValueError("Output Ch selector readback did not match")
-    return observed
+    return client.write_parameter(param, meta["generation"], desired)
 
 
 def _capture_output_contexts(client, device, output_field, initial_selector, issues):
@@ -381,21 +382,19 @@ def _capture_output_contexts(client, device, output_field, initial_selector, iss
         return []
     try:
         for raw, label in selections:
-            _write_selector(client, address, output_field, raw)
+            _write_selector(client, device, initial_selector, raw)
             response, meta = _fresh_metadata(client, address)
             _assert_selector_safety(response)
             selector = client.read_parameter(address, output_field, meta["generation"])
-            if selector.get("value") != raw:
+            if selector.get("value") != raw or _context_fingerprint(selector) != _context_fingerprint(initial_selector):
                 raise ValueError(f"output selector did not reach {label}")
             captured = {}
             for key in sorted(dependent_fields):
-                response, meta = _fresh_metadata(client, address)
                 p = client.read_parameter(address, dependent_fields[key], meta["generation"])
                 if _name_key(p.get("name")) != key:
                     raise ValueError(f"selector-dependent field {key} changed identity")
                 captured[key] = _captured_field(p)
             for field, before in unrelated_persistent.items():
-                response, meta = _fresh_metadata(client, address)
                 p = client.read_parameter(address, field, meta["generation"])
                 current = _captured_field(p)
                 if current != before:
@@ -407,7 +406,7 @@ def _capture_output_contexts(client, device, output_field, initial_selector, iss
         issues.append({"device": address, "field": output_field, "reason": "Output Ch sweep failed: " + str(exc)})
     finally:
         try:
-            _write_selector(client, address, output_field, original)
+            _write_selector(client, device, initial_selector, original)
         except ValueError as exc:
             issues.append({"device": address, "field": output_field,
                            "reason": "failed to restore original Output Ch cursor; outcome unknown: " + str(exc)})
@@ -431,9 +430,17 @@ def capture_snapshot(client: RadioClient, selector_sweep: bool = False, discover
     addresses = [device.get("address") for device in devices]
     if len(addresses) != len(set(addresses)):
         raise ValueError("Remote returned duplicate device addresses")
+    # Changing Output Ch invalidates the firmware's descriptor generation for every device.
+    if selector_sweep:
+        devices = sorted(devices, key=lambda d: d["address"] != ROLE_ADDRESS["rx"])
     for raw_device in devices:
         meta = _metadata(raw_device)
         role = _device_role(meta["address"])
+        if selector_sweep and role != "rx" and "rx" in roles:
+            _, fresh = _fresh_metadata(client, meta["address"])
+            if not _same_target(meta, fresh):
+                raise ValueError("device changed during output sweep")
+            meta = fresh
         record = {**meta, "role": role, "fields": [], "information": [], "outputContexts": [], "excluded": [],
                   "notCaptured": [], "complete": True}
         output_selector = None
@@ -522,6 +529,7 @@ def capture_snapshot(client: RadioClient, selector_sweep: bool = False, discover
             record["complete"] = False
             snapshot["complete"] = False
         snapshot["devices"].append(record)
+    snapshot["devices"].sort(key=lambda d: addresses.index(d["address"]))
     final = client.devices()
     tx = next((d for d in snapshot["devices"] if d["role"] == "tx"), None)
     if tx is not None:
@@ -622,11 +630,7 @@ def _match_field(source, targets):
 
 
 def _capability_hash(fields):
-    stable = []
-    for field in sorted(fields, key=lambda item: item["field"]):
-        item = {key: field.get(key) for key in
-                ("field", "type", "name", "unit", "minimum", "maximum", "options", "role", "parent", "writable")}
-        stable.append(item)
+    stable = [_context_fingerprint(field) for field in sorted(fields, key=lambda item: item["field"])]
     return _sha256(_canonical(stable))
 
 
@@ -648,6 +652,13 @@ def _read_live_device(client, metadata):
 def _context_fingerprint(field):
     return {key: field.get(key) for key in
             ("field", "type", "name", "unit", "minimum", "maximum", "options", "role", "parent", "writable")}
+
+
+def _same_write_field(original, live):
+    expected = _context_fingerprint(original)
+    if original["name"] == "Telem Ratio":
+        expected["unit"] = live.get("unit")  # Shows the bandwidth of the selected ratio.
+    return not live.get("hidden") and _context_fingerprint(live) == expected
 
 
 def _context_value(field):
@@ -849,7 +860,8 @@ def _validate_preview(preview, confirmed):
             raise ValueError("invalid receiver output-context plan")
         if not 0 < len(plan["contexts"]) <= MAX_OUTPUTS:
             raise ValueError("preview exceeds 16 receiver output contexts")
-        if any(not isinstance(row.get("changes"), list) or len(row["changes"]) > 2
+        if any(not isinstance(row.get("dependencies"), dict) or
+               not isinstance(row.get("changes"), list) or len(row["changes"]) > 2
                for row in plan["contexts"]):
             raise ValueError("invalid receiver output-context changes")
 
@@ -874,15 +886,21 @@ def _same_connection_context(response, context):
 
 def _same_target(expected, actual):
     return all(expected.get(key) == actual.get(key) for key in
-               ("address", "serial", "hardwareVersion", "softwareVersion", "parameterVersion"))
+               ("address", "name", "fieldCount", "serial", "hardwareVersion", "softwareVersion", "parameterVersion"))
 
 
-def _fresh_field_map(client, target):
-    response, metadata = _fresh_metadata(client, target["address"])
+def _fresh_field(client, target, original):
+    _, metadata = _fresh_metadata(client, target["address"])
     if not _same_target(target, metadata):
         raise ValueError("target device identity or firmware changed; preview again")
     fields = _read_live_device(client, metadata)
-    return response, metadata, {field["field"]: field for field in fields}, _capability_hash(fields)
+    response, current = _fresh_metadata(client, target["address"])
+    if current != metadata or response.get("modelId") != target.get("modelId"):
+        raise ValueError("target generation or selected model changed; preview again")
+    live = next((p for p in fields if p["field"] == original["field"]), None)
+    if not live or not _same_write_field(original, live):
+        raise ValueError("field descriptor changed; preview again")
+    return response, metadata, live
 
 
 def _confirm_preview_state(client, preview, target):
@@ -900,6 +918,8 @@ def _confirm_preview_state(client, preview, target):
     if _capability_hash(params) != target.get("capabilitySha256"):
         raise ValueError("target descriptors or options changed; preview again")
     by_field = {p["field"]: p for p in params}
+    if any(change.get("field") not in by_field for change in preview["changes"]):
+        raise ValueError("preview contains an unavailable field")
     for before in preview["priorValues"]:
         current = by_field.get(before["field"])
         if not current or current.get("value") != before["value"] or current.get("hash") != before["descriptorHash"]:
@@ -956,22 +976,30 @@ def _verify_output_contexts(preview, live_rx):
                 raise ValueError("receiver output-context descriptors or prior values changed; preview again")
 
 
-def _read_context_fields(client, address, row):
+def _read_context_fields(client, target, selector, row):
+    address = target["address"]
+    _, metadata = _fresh_metadata(client, address)
+    if not _same_target(target, metadata) or metadata["generation"] != target["generation"]:
+        raise ValueError("receiver changed before output write")
     values = {}
-    for key, before in row["prior"].items():
-        _, metadata = _fresh_metadata(client, address)
+    for key, before in {**row["prior"], **row["dependencies"]}.items():
         param = client.read_parameter(address, before["descriptor"]["field"], metadata["generation"])
         captured = _captured_field(param)
-        if _context_fingerprint(captured) != before["descriptor"]:
+        if (param.get("hidden") or _context_fingerprint(captured) != before["descriptor"] or
+                key in row["dependencies"] and captured["value"] != before["value"]):
             raise ValueError(f"receiver {row['selectorLabel']} {key} descriptor changed")
         values[key] = (param, captured, metadata)
+    cursor = client.read_parameter(address, selector["field"], metadata["generation"])
+    if (cursor.get("hidden") or _context_fingerprint(cursor) != _context_fingerprint(selector) or
+            cursor.get("value") != row["selectorRaw"]):
+        raise ValueError("receiver output selection changed before write")
     return values
 
 
 def _apply_output_plan(client, preview, target, connection_context):
     plan = preview["outputPlan"]
     address = target["address"]
-    selector_field = plan["selector"]["field"]
+    selector = plan["selector"]
     original_selector = None
     expected_generation = target["generation"]
     applied, rollback, failures = [], [], []
@@ -1001,18 +1029,17 @@ def _apply_output_plan(client, preview, target, connection_context):
             response, metadata = _fresh_metadata(client, address)
             if metadata["generation"] != expected_generation or not _same_target(target, metadata):
                 raise ValueError("receiver generation or identity changed before output selection")
-            selected = _write_selector(client, address, selector_field, row["selectorRaw"])
+            selected = _write_selector(client, target, selector, row["selectorRaw"])
             if selected.get("value") != row["selectorRaw"]:
                 raise ValueError(f"failed to select {row['selectorLabel']}")
             _, metadata = _fresh_metadata(client, address)
             expected_generation = target["generation"] = metadata["generation"]
-            context_fields = _read_context_fields(client, address, row)
             for change in row["changes"]:
                 response = client.status()
                 _safe_for_apply(response)
                 _assert_selector_safety(response)
                 _same_connection_context(response, connection_context)
-                fresh = _read_context_fields(client, address, row)
+                fresh = _read_context_fields(client, target, selector, row)
                 live, captured, metadata = fresh[change["key"]]
                 prior = row["prior"][change["key"]]
                 if (metadata["generation"] != expected_generation or
@@ -1051,10 +1078,10 @@ def _apply_output_plan(client, preview, target, connection_context):
                 _, metadata = _fresh_metadata(client, address)
                 if metadata["generation"] != expected_generation or not _same_target(target, metadata):
                     raise ValueError("receiver generation or identity changed before rollback")
-                _write_selector(client, address, selector_field, row["selectorRaw"])
+                _write_selector(client, target, selector, row["selectorRaw"])
                 _, metadata = _fresh_metadata(client, address)
                 expected_generation = target["generation"] = metadata["generation"]
-                live_values = _read_context_fields(client, address, row)
+                live_values = _read_context_fields(client, target, selector, row)
                 live, captured, metadata = live_values[change["key"]]
                 if live.get("value") != change["value"]:
                     raise ValueError("current value no longer matches this receiver operation")
@@ -1078,7 +1105,7 @@ def _apply_output_plan(client, preview, target, connection_context):
             _safe_for_apply(response)
             _assert_selector_safety(response)
             _same_connection_context(response, connection_context)
-            _write_selector(client, address, selector_field, original_selector)
+            _write_selector(client, target, selector, original_selector)
             _, metadata = _fresh_metadata(client, address)
             target["generation"] = metadata["generation"]
         except ValueError as exc:
@@ -1105,7 +1132,7 @@ def apply_preview(client: RadioClient, preview: dict, confirmed: bool = False,
                   receiver_confirmed: bool = False):
     _validate_preview(preview, confirmed)
     target = preview.get("target")
-    if not isinstance(target, dict):
+    if not isinstance(target, dict) or target.get("address") != ROLE_ADDRESS[preview["scope"]]:
         raise ValueError("preview has no target binding")
     if preview["scope"] == "rx" and not receiver_confirmed:
         raise ValueError("receiver changes require explicit physical receiver acknowledgment")
@@ -1127,12 +1154,10 @@ def apply_preview(client: RadioClient, preview: dict, confirmed: bool = False,
             response = client.status()
             _safe_for_apply(response)
             _same_connection_context(response, connection_context)
-            response, metadata, fresh_fields, _ = _fresh_field_map(client, target)
+            response, metadata, live = _fresh_field(client, target, fields[change["field"]])
             if metadata["generation"] != expected_generation:
                 raise ValueError("target generation changed during apply; stopped before write")
-            live = fresh_fields.get(change["field"])
-            if (not live or live.get("type") != change["type"] or live.get("value") != change["expected"] or
-                    live.get("unit", "") != change["unit"] or live.get("name", "") != change["name"]):
+            if live.get("value") != change["expected"]:
                 raise ValueError(f"field {change['name']} changed after preview; stopped before write")
             _recheck_change(change, live)
             if not live.get("writable") or live.get("hidden"):
@@ -1150,8 +1175,7 @@ def apply_preview(client: RadioClient, preview: dict, confirmed: bool = False,
             # A timed-out acknowledgment is never retried blindly. Read once to
             # determine whether this value was applied before considering rollback.
             try:
-                response, metadata, fresh_fields, _ = _fresh_field_map(client, target)
-                current = fresh_fields[change["field"]]
+                response, metadata, current = _fresh_field(client, target, fields[change["field"]])
                 if current["value"] == change["value"]:
                     applied.append(change)
                     expected_generation = target["generation"] = metadata["generation"]
@@ -1174,12 +1198,11 @@ def apply_preview(client: RadioClient, preview: dict, confirmed: bool = False,
                 response = client.status()
                 _safe_for_apply(response)
                 _same_connection_context(response, connection_context)
-                response, metadata, fresh_fields, _ = _fresh_field_map(client, target)
+                response, metadata, live = _fresh_field(client, target, fields[change["field"]])
                 if metadata["generation"] != expected_generation:
                     raise ValueError("target generation changed before rollback")
                 _safe_for_apply(response)
-                live = fresh_fields.get(change["field"])
-                if not live or live.get("value") != change["value"]:
+                if live.get("value") != change["value"]:
                     rollback.append({"field": change["field"], "status": "not-restored",
                                      "reason": "current value no longer matches this operation"})
                     partially_changed = True
@@ -1295,7 +1318,8 @@ def main(argv=None):
             snapshot = read_document(args.snapshot, ".remote-radio.json")
             preview = make_preview(client, snapshot, args.device_role, selector_sweep=args.selector_sweep)
             write_document(args.out, preview, ".remote-radio-preview.json")
-            print(f"Previewed {preview['scope']} group: {len(preview['changes'])} change(s); expires at {preview['expiresAt']}")
+            count = len(preview["changes"]) + sum(len(row["changes"]) for row in preview.get("outputPlan", {}).get("contexts", []))
+            print(f"Previewed {preview['scope']} group: {count} change(s); expires at {preview['expiresAt']}")
             return 0
         preview = read_document(args.preview, ".remote-radio-preview.json")
         result = apply_preview(client, preview, args.confirmed, receiver_confirmed=args.receiver_confirmed)

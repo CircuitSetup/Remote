@@ -23,7 +23,10 @@ void remoteSettingsChanged(){++settingsGeneration;}
 static uint32_t maintenanceExpires=0;
 bool remoteSettingsBusy() {return crsfSettingsSaving || crsfSettingsRecoveryBlocked;}
 bool remoteRadioReviewPending() {return snapshotELRSPortalPreferences().radioReview!=0;}
-bool remoteMaintenanceActive() {return maintenanceExpires && (int32_t)(millis()-maintenanceExpires)<0;}
+bool remoteMaintenanceActive() {
+    if(maintenanceExpires && (int32_t)(millis()-maintenanceExpires)>=0)maintenanceExpires=0;
+    return maintenanceExpires!=0;
+}
 void remoteSetMaintenance(bool enabled) {maintenanceExpires=enabled?millis()+300000U:0;}
 struct RfObservation {RemoteRfChoice choice;uint32_t generation=0,at=0,operationId=0;uint8_t field=0;};
 static RfObservation rfObservations[8];
@@ -39,9 +42,14 @@ const char *remoteParameterRole(const ELRSParameterView &p) {
     for(unsigned i=0;i<8;i++)if(!strcmp(name,tokens[i]))return rfRoles[i];return "";
 }
 void remoteObserveRfChoice(const ELRSParameterView &p,uint32_t operationId) {
+    if(p.device!=0xee)return;
+    for(auto &r:rfObservations)if(r.field==p.field && r.generation==p.generation) {
+        if(r.operationId==operationId)return;
+        r={};
+    }
     const char *role=remoteParameterRole(p);if(!*role)return;unsigned slot=0;while(slot<8&&strcmp(role,rfRoles[slot]))slot++;
     const char *label;size_t length;if(slot==8 || !p.optionAt(p.value.raw,label,length) || !length || length>=64 || strlen(p.unit())>=24)return;
-    auto &record=rfObservations[slot];if(record.operationId==operationId && record.generation==p.generation)return;
+    auto &record=rfObservations[slot];
     record={};snprintf(record.choice.role,24,"%s",role);memcpy(record.choice.label,label,length);snprintf(record.choice.unit,24,"%s",p.unit());record.choice.descriptorHash=p.value.descriptorHash;
     record.generation=p.generation;record.at=millis();record.operationId=operationId;record.field=p.field;
 }
@@ -145,6 +153,7 @@ bool refreshRadioProof(bool descriptors) {
         if(descriptors)for(unsigned i=0;i<8;i++){auto previous=rfObservations[i];if(!previous.field||previous.generation!=generation)continue;const uint32_t id=++rfProofOperationId;
             if(!config.read(0xee,previous.field,generation,id)||!awaitRead(id))return false;
             const auto *p=config.parameter();if(!p)return false;remoteObserveRfChoice(*p,id);
+            if(rfObservations[i].operationId!=id)return false;
         }
         const uint32_t id=++rfProofOperationId;if(!config.readRadioStatus(id)||!awaitRead(id))return false;
     }
@@ -177,7 +186,11 @@ bool applyRemoteTransfer(const RemoteRestorePreview &preview,RemoteTransferError
     if(!preview.valid || (int32_t)(millis()-preview.expiresAt)>=0)return remoteTransferFail(e,RemoteTransferCode::StalePreview,"preview","Preview expired");
     if(!refreshRadioProof(true))return remoteTransferFail(e,RemoteTransferCode::Busy,"radio","Fresh radio proof unavailable");
     if(!applySafe(e))return false;
-    RemoteSettingsSnapshot before,candidate;char hash[65];File file=remoteUploadStorage().open(remoteUploadPath(),"r");
+    struct Snapshots {RemoteSettingsSnapshot before,candidate;};
+    std::unique_ptr<Snapshots> snapshots(new(std::nothrow) Snapshots);
+    if(!snapshots)return remoteTransferFail(e,RemoteTransferCode::TooLarge,"file","No CRSF preview memory");
+    auto &before=snapshots->before,&candidate=snapshots->candidate;
+    char hash[65];File file=remoteUploadStorage().open(remoteUploadPath(),"r");
     bool valid=captureRemoteSettings(before,e) && before.generation==preview.settingsGeneration && before.deviceGeneration==preview.deviceGeneration && before.capabilityFingerprint==preview.capabilityFingerprint && settingsHash(before,hash,e) && !strcmp(hash,preview.settingsHash) && fileHash(file,hash) && !strcmp(hash,preview.fileHash);
     if(!valid){file.close();return remoteTransferFail(e,RemoteTransferCode::StalePreview,"preview","File, CRSF settings or capabilities changed");}
     valid=decodeFile(file,preview.kind,before,candidate,e);file.close();if(!valid)return false;

@@ -9,6 +9,17 @@ static bool isReceiverModelId(const ELRSParameterView &view)
            (!strcmp(view.name(), "Model Id") || !strcmp(view.name(), "Model ID"));
 }
 
+static uint32_t fieldIdentity(const ELRSParameterView &view)
+{
+    // Parent, flags, type, name and choices must survive a write. Command status and telemetry rate vary.
+    const size_t end = view.type == 9 ? view.unitOffset - 4 : view.nameOffset + strlen(view.name()) + 1;
+    uint32_t hash = 2166136261UL;
+    for(size_t i = 0; i < end; i++) hash = (hash ^ view.data[i]) * 16777619UL;
+    if(strcmp(view.name(), "Telem Ratio"))
+        for(const char *p = view.unit(); *p; ++p) hash = (hash ^ (uint8_t)*p) * 16777619UL;
+    return hash;
+}
+
 bool elrsIsValidRadioPreferences(const ELRSRadioPreferences &p)
 {
     return p.modelId <= 63 && p.telemetry[0] && p.dynamic[0] && p.maxPower.label[0] &&
@@ -112,6 +123,7 @@ bool ELRSDeviceConfig::begin(Request request, uint8_t device, uint8_t field, uin
         fail(ELRSDeviceError::Unsupported);
         return false;
     }
+    if(device == 0xEE && field && field == _modelMatchField) _modelIdKnown = false;
     _status.state = ELRSOperationState::Queued;
     return true;
 }
@@ -150,18 +162,19 @@ bool ELRSDeviceConfig::selectModel(uint8_t model, uint32_t generation, uint32_t 
     return begin(SelectModel, 0xEE, _modelMatchField, generation, id);
 }
 
-bool ELRSDeviceConfig::command(uint8_t device, uint8_t field, uint32_t generation, uint8_t action, uint32_t id)
+bool ELRSDeviceConfig::command(uint8_t device, uint8_t field, uint32_t generation, uint8_t action, uint32_t id, uint32_t hash)
 {
     if(busy()) {
         if(_request != Command || _status.id != id || _status.device != device || _status.field != field ||
-           _status.generation != generation || _queued || (action != 5 &&
+           _status.generation != generation || _queued || _phase != 3 || _chunkActive || (action != 5 &&
            !(action == 4 && _status.state == ELRSOperationState::ConfirmationRequired))) return false;
-        _desired = ELRSParameterValue(13, action);
+        _desired.raw = action;
         _phase = 1;
         _status.state = ELRSOperationState::Queued;
         return true;
     }
     if(action != 1) return false;
+    _expected.descriptorHash = hash;
     _desired = ELRSParameterValue(13, action);
     return begin(Command, device, field, generation, id);
 }
@@ -289,6 +302,7 @@ void ELRSDeviceConfig::sent(uint32_t now)
         _settleUntil = _transport->lastServiceTxAt() + 100;
         _status.state = _request == Command ? ELRSOperationState::Running : ELRSOperationState::Queued;
         if(_request == Command) { _commandSent = true; _commandReplyAt = now; _nextPollAt = now + 200; }
+        if(_request == SelectModel) _modelIdKnown = false;
         _view.dataLength = 0;
         _chunk = 0;
         _chunkActive = false;
@@ -428,6 +442,10 @@ bool ELRSDeviceConfig::onFrame(uint8_t type, const uint8_t *payload, size_t leng
         _queued = false;
     }
     size_t bytes = length - 4;
+    if(!_chunkActive) {
+        _viewReady = false;
+        _view = ELRSParameterView();
+    }
     if(_view.dataLength + bytes > sizeof(_view.data)) { fail(ELRSDeviceError::TooLarge); return false; }
     memcpy(_view.data + _view.dataLength, payload + 4, bytes);
     _view.dataLength += bytes;
@@ -444,7 +462,14 @@ bool ELRSDeviceConfig::onFrame(uint8_t type, const uint8_t *payload, size_t leng
     _viewReady = true;
     if(_request == Command) {
         if(_view.type != 13 || _view.hidden() || !supportedRole()) { fail(ELRSDeviceError::Unsupported); return false; }
-        if(_phase == 0) { _phase = 1; _status.state = ELRSOperationState::Queued; return true; }
+        if(_phase == 0) {
+            if(_view.commandStatus || (_expected.descriptorHash && _view.value.descriptorHash != _expected.descriptorHash)) {
+                fail(ELRSDeviceError::Stale); return false;
+            }
+            _desired.descriptorHash = fieldIdentity(_view);
+            _phase = 1; _status.state = ELRSOperationState::Queued; return true;
+        }
+        if(fieldIdentity(_view) != _desired.descriptorHash) { fail(ELRSDeviceError::Stale); return false; }
         _commandReplyAt = now;
         _chunk = 0;
         _chunkActive = false;
@@ -473,19 +498,24 @@ bool ELRSDeviceConfig::onFrame(uint8_t type, const uint8_t *payload, size_t leng
                    (_view.type == 9 && !_view.optionAt((uint8_t)_desired.raw, option, optionLength))) {
                     fail(ELRSDeviceError::Unsupported); return false;
                 }
-            }
-            if(_request == AssignReceiver && (!_modelIdKnown || _modelId != _assignModelId || strcmp(_view.name(), "Model Match"))) {
+                _desired.descriptorHash = fieldIdentity(_view);
+            } else if(!_modelIdKnown || _view.field != _modelMatchField ||
+                      (_request == AssignReceiver && (_modelId != _assignModelId || _view.maximum.raw != 1 ||
+                                                       strcmp(_view.options(), "Off;On")))) {
                 fail(ELRSDeviceError::Stale); return false;
             }
             _phase = 1;
             _status.state = ELRSOperationState::Queued;
             return true;
         }
-        uint8_t selected;
+        if((_request == Write && (!_view.writable || _view.hidden() || fieldIdentity(_view) != _desired.descriptorHash)) ||
+           (_request == SelectModel && (!_modelIdKnown || _modelMatchField != _view.field))) {
+            fail(ELRSDeviceError::Stale); return false;
+        }
         char *end = NULL;
         const long receiverId = _request == AssignReceiver ? strtol(_view.info(), &end, 10) : 0;
         if(_phase != 2 || (_request == Write && _view.value.raw != _desired.raw) ||
-           (_request == SelectModel && (!readModelId(selected) || selected != _desired.raw)) ||
+           (_request == SelectModel && _modelId != _desired.raw) ||
            (_request == AssignReceiver && (!isReceiverModelId(_view) || end == _view.info() || *end || receiverId != _assignModelId))) {
             fail(ELRSDeviceError::Rejected); _viewReady = true; return false;
         }
@@ -583,9 +613,9 @@ bool ELRSDeviceConfig::parseField()
     uint32_t hash = 2166136261UL;
     for(size_t i = 0; i < _view.dataLength; i++) hash = (hash ^ _view.data[i]) * 16777619UL;
     _view.value.descriptorHash = hash;
-    if(_view.device == 0xEE && !strcmp(_view.name(), "Model Match")) {
-        _modelMatchField = _view.field;
-        _modelIdKnown = readModelId(_modelId);
+    if(_view.device == 0xEE && (_view.field == _modelMatchField || !strcmp(_view.name(), "Model Match"))) {
+        _modelIdKnown = _view.type == 9 && !_view.hidden() && !strcmp(_view.name(), "Model Match") && readModelId(_modelId);
+        _modelMatchField = _modelIdKnown ? _view.field : 0;
     }
     if(isReceiverModelId(_view))
         _receiverModelFields[device] = _view.field;

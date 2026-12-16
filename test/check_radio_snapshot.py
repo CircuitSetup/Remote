@@ -105,9 +105,11 @@ class FakeRemote:
                 p["value"] = int(action["value"])
             else:
                 p["value"] = int(action["value"])
-            self.device(d)["generation"] += 1
-            for other in self.params[d].values():
-                other["generation"] = self.device(d)["generation"]
+            # Firmware invalidates descriptors for the whole roster after selector writes.
+            for device in self.devices if d == 236 and f == 1 else [self.device(d)]:
+                device["generation"] += 1
+                for other in self.params[device["address"]].values():
+                    other["generation"] = device["generation"]
             p = dict(p)
             if f == self.unknown_write_field:
                 self.unreadable_fields.add((d, f))
@@ -359,6 +361,23 @@ class RadioSnapshotTests(unittest.TestCase):
         rx_preview = make_preview(self.client, rx_snapshot, device_role="rx", selector_sweep=True)
         self.assertTrue(all(not row["changes"] for row in rx_preview["outputPlan"]["contexts"]))
 
+    def test_selector_sweep_keeps_tx_current_in_either_discovery_order(self):
+        for _ in range(2):
+            snapshot = capture_snapshot(self.client, selector_sweep=True)
+            self.assertTrue(snapshot["complete"], snapshot["devices"])
+            self.fake.devices.reverse()
+
+    def test_selector_restore_never_writes_to_a_repurposed_field(self):
+        write = self.client.write_parameter
+        def replace_selector(*args):
+            result = write(*args)
+            self.fake.params[236][1]["name"] = "Protocol"
+            return result
+        self.client.write_parameter = replace_selector
+        snapshot = capture_snapshot(self.client, selector_sweep=True)
+        self.assertFalse(snapshot["complete"])
+        self.assertEqual(self.fake.params[236][1]["value"], 1)
+
     def _rx_context_preview(self):
         self.fake.params[236][1]["value"] = 0
         self.fake.context_values[236] = {0: {2: 0, 3: 0, 4: 0}, 1: {2: 1, 3: 0, 4: 1}}
@@ -433,6 +452,24 @@ class RadioSnapshotTests(unittest.TestCase):
             apply_preview(self.client, preview, confirmed=True, receiver_confirmed=True)
         self.assertEqual(caught.exception.result["status"], "outcome-unknown")
         self.assertEqual(self.fake.params[236][1]["value"], 1)
+
+    def test_rx_apply_rechecks_output_after_reading_context_fields(self):
+        _, preview = self._rx_context_preview()
+        self.fake.actions.clear()
+        read = self.client.read_parameter
+
+        def move_cursor(device, field, generation):
+            result = read(device, field, generation)
+            # Move once the preflight sweep has restored Output 1 and apply reads its input.
+            if device == 236 and field == 2 and any(
+                    a["action"] == "write" and a["value"] == "0" for a in self.fake.actions):
+                self.fake.params[236][1]["value"] = 1
+            return result
+
+        self.client.read_parameter = move_cursor
+        with self.assertRaisesRegex(ApplyError, "output selection changed"):
+            apply_preview(self.client, preview, confirmed=True, receiver_confirmed=True)
+        self.assertFalse(any(a["action"] == "write" and a["field"] != "1" for a in self.fake.actions))
 
     def test_selector_sweep_captures_outputs_and_restores_original_cursor(self):
         self.fake.params[236][1]["value"] = 1
@@ -576,6 +613,33 @@ class RadioSnapshotTests(unittest.TestCase):
             apply_preview(self.client, preview, confirmed=True)
         self.assertFalse(any(action["action"] == "write" for action in self.fake.actions))
 
+    def test_lost_ack_does_not_undo_a_repurposed_selection(self):
+        preview = self._two_change_preview()
+        write = self.client.write_parameter
+        def lose_ack(*args):
+            write(*args)
+            self.fake.params[238][1]["options"] = "Unrelated;Choices"
+            raise OperationOutcomeUnknown("lost response")
+        self.client.write_parameter = lose_ack
+        with self.assertRaises(ApplyError) as caught:
+            apply_preview(self.client, preview, confirmed=True)
+        self.assertEqual(caught.exception.result["status"], "outcome-unknown")
+        self.assertEqual(self.fake.params[238][1]["value"], 0)
+
+    def test_selected_profile_change_stops_apply_and_rollback(self):
+        preview = self._two_change_preview()
+        write = self.client.write_parameter
+
+        def change_model(*args):
+            result = write(*args)
+            self.fake.model_id += 1
+            return result
+
+        self.client.write_parameter = change_model
+        with self.assertRaisesRegex(ApplyError, "selected model changed"):
+            apply_preview(self.client, preview, confirmed=True)
+        self.assertEqual([a["field"] for a in self.fake.actions if a["action"] == "write"], ["1"])
+
     def test_apply_rolls_back_verified_prior_write_after_later_failure(self):
         preview = self._two_change_preview()
         self.fake.fail_write_field = 2
@@ -645,7 +709,8 @@ class RadioSnapshotTests(unittest.TestCase):
         self.assertEqual(self.client.read_parameter(238, 1, 1)["value"], 1)
 
     def test_invalid_completed_write_value_reconciles_without_replaying_post(self):
-        for readback in ({}, {"value": "0"}, {"value": 0.0}, {"value": False}, {"value": 1}):
+        for readback in ({}, {"value": "0"}, {"value": 0.0}, {"value": False}, {"value": 1},
+                         {"value": 0, "options": "Other;Choices"}):
             for unreadable in (False, True):
                 with self.subTest(readback=readback, unreadable=unreadable):
                     self.fake.unreadable_fields.clear()
@@ -672,6 +737,12 @@ class RadioSnapshotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disarmed"):
             capture_snapshot(self.client, selector_sweep=True)
         self.assertFalse(any(action["action"] == "write" for action in self.fake.actions))
+
+    def test_telemetry_bandwidth_can_change_on_write(self):
+        param = self.fake.params[238][2]
+        param.update(name="Telem Ratio", unit=" (100bps)")
+        self.fake.invalid_write_readback = ({"value": 0, "unit": " (500bps)"}, False)
+        self.assertEqual(self.client.write_parameter(param, 1, 0)["value"], 0)
 
     def test_apply_requires_maintenance_fresh_disarmed_status(self):
         preview = self._two_change_preview()

@@ -342,6 +342,16 @@ static void test_filter_and_hysteresis_update_once_per_new_sample() {
     for(int i = 0; i < 4; i++) assert(axes[i] > first[i] && axes[i] <= old[i] + 400);
     puts("test_filter_and_hysteresis_update_once_per_new_sample passed");
 }
+static void test_stalled_sweep_cannot_unlock_throttle() {
+    resetFixture(UINT32_MAX-50, UINT32_MAX-1500);
+    ELRSCrsfMode mode; Wire.values[3] = 1024; beginMode(mode);
+    while(Wire.starts < 4 && testClockUs < 20000) { mode.loop(0); advanceTestTime(20); }
+    assert(Wire.starts == 4 && Wire.latched == 1024 && !mode.throttleReady());
+    advanceTestTime(150000);
+    Wire.values[3] = 2047;
+    runFor(mode, 50000);
+    assert(Wire.sweeps && !mode.throttleReady() && ticks(2) == 992);
+}
 static void test_throttle_lock_requires_raw_and_filtered_center() {
     resetFixture(); ELRSCrsfMode mode;
     for(int i = 0; i < 4; i++) Wire.values[i] = 0;
@@ -456,6 +466,7 @@ int main(int argc, char **argv) {
     test_cached_axes_do_not_refresh_input_age();
     test_identical_new_sweeps_remain_fresh();
     test_filter_and_hysteresis_update_once_per_new_sample();
+    test_stalled_sweep_cannot_unlock_throttle();
     test_throttle_lock_requires_raw_and_filtered_center();
     test_adapter_neutral_endpoints_limits_and_consumers();
     test_calibration_discards_inflight_sweep_and_captures_fresh_once();
