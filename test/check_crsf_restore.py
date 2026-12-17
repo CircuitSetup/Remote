@@ -200,6 +200,32 @@ static void testFileValidation() {
     assert(!validateRemoteTransfer(file, RemoteTransferKind::ModelProfile, target, rejected, error));
     assert(error.code == RemoteTransferCode::TooLarge); file.close();
 }
+static void testBackupRejectsInvalidModelAndCalibration() {
+    const auto target = capture();
+    RemoteSettingsSnapshot result; RemoteTransferError error;
+    DynamicJsonDocument doc(REMOTE_TRANSFER_JSON_CAPACITY);
+    assert(remoteEncodeBackup(doc.to<JsonObject>(), target, error));
+    std::string json; serializeJson(doc, json);
+    assert(!deserializeJson(doc, json));
+    auto decode = [&]() { return remoteDecodeTransfer(doc.as<JsonVariantConst>(),
+        RemoteTransferKind::DeviceBackup, target, result, error); };
+    assert(decode());
+    doc["model"]["schemaVersion"] = 2;
+    assert(!decode());
+    doc["model"]["schemaVersion"] = 1;
+    doc["model"]["format"] = "unknown";
+    assert(!decode());
+    doc["model"]["format"] = "remote-model";
+    doc["calibration"][3][2] = 2048;
+    assert(!decode());
+    doc["calibration"][3][2] = 2047;
+    assert(decode());
+    doc["model"]["inputs"][3]["deadband"] = 10;
+    doc["calibration"][3][2] = doc["calibration"][3][1].as<int>() + 10;
+    assert(!decode());
+    doc["calibration"][3][2] = doc["calibration"][3][1].as<int>() + 11;
+    assert(decode());
+}
 static void testImportsCannotLeaveCrsfDisabled() {
     const unsigned calls = saveCalls;
     const auto original = livePortal;
@@ -256,6 +282,13 @@ static void testRadioReviewRequiresActiveCrsfAndReadback() {
     livePortal.radioReview = 1;
     remoteRadioPreferences = livePortal.radio;
     remoteSetMaintenance(true);
+    const auto start = testNow;
+    testNow += 300000;
+    assert(!remoteMaintenanceActive());
+    testNow += 0x80000001UL;
+    assert(!remoteMaintenanceActive());
+    testNow = start;
+    remoteSetMaintenance(true);
     unsigned calls = saveCalls;
     assert(!remoteCompleteRadioReview());
     assert(livePortal.radioReview == 1 && saveCalls == calls);
@@ -296,6 +329,10 @@ static void testCapabilityBindingAndStorage() {
     auto p = preview(encodeModel(target, 30, 7), target);
     assert(p.capabilityFingerprint == target.capabilityFingerprint);
     choice.value.raw = 1; remoteObserveRfChoice(choice, 2); expectStale(p);
+    target = capture();
+    p = preview(encodeModel(target, 30, 7), target);
+    choice.flags = 0x80; remoteObserveRfChoice(choice, 3); expectStale(p);
+    assert(capture().rfChoiceCount == 0);
 
     haveFS = true; haveSD = true; FlashROMode = true;
     assert(remoteUploadAvailable() && &remoteUploadStorage() == &SD);
@@ -315,6 +352,7 @@ int main() {
     livePortal.radio.modelId = 2; strcpy(livePortal.radio.telemetry, "Std");
     strcpy(livePortal.radio.dynamic, "Off"); strcpy(livePortal.radio.maxPower.label, "100mW");
     strcpy(livePortal.radio.maxPower.unit, "mW");
+    testBackupRejectsInvalidModelAndCalibration();
     testPreviewShowsModelChanges(); testFileValidation(); testImportsCannotLeaveCrsfDisabled(); testPreviewBindingAndApply(); testRadioReviewRequiresActiveCrsfAndReadback(); testCapabilityBindingAndStorage();
     puts("CRSF model bounds, preview binding/expiry, upload selection and CRSF-only review pass");
 }

@@ -229,6 +229,12 @@ async function liveControls(){
 }
 
 async function receiverContextAndCommands(){
+ const moved=fixture();await settle();await moved.elements.rxRefresh.onclick();
+ stage(moved,'rxFields','Incoming RC channel',4);
+ moved.params.find(p=>p.name==='Output Ch').value=2;
+ await moved.elements.rxSave.onclick();
+ assert.equal(moved.radio.appliedWrites.length,0,'a changed output selector cannot redirect a staged receiver edit');
+ assert.match(moved.elements.message.textContent,/output.*refresh/i);
  const f=fixture();await settle();await f.elements.txRefresh.onclick();await f.elements.rxRefresh.onclick();
  const output=inputFor(f,'rxFields','Physical PWM output'),oldInput=inputFor(f,'rxFields','Incoming RC channel');
  assert.equal(output.tag,'select');assert.equal(output.options[1].textContent,'Output 2');assert.equal(oldInput.options[2].textContent,'CH3');
@@ -237,6 +243,7 @@ async function receiverContextAndCommands(){
  oldInput.value='4';oldInput.oninput();const before=f.calls.length;await f.elements.rxSave.onclick();assert(!f.calls.slice(before).some(c=>c.action==='write'),'stale input context cannot be saved');
  await f.elements.rxRefresh.onclick();f.radio.confirm=false;await buttonFor(f,'rxFields','Capture failsafe positions').onclick();assert(!f.calls.some(c=>c.action==='command'));
  f.radio.confirm=true;await buttonFor(f,'rxFields','Capture failsafe positions').onclick();assert.equal(f.elements.confirm.hidden,false);assert.equal(f.elements.cancel.hidden,false);
+ assert.equal(f.calls.find(c=>c.action==='command').hash,String(f.params.find(p=>p.name==='Set Failsafe Pos').hash));
  await f.elements.cancel.onclick();assert(f.calls.some(c=>c.action==='command'&&c.status==='5'&&c.device==='236'&&c.generation==='9'&&c.operationId));
  await f.elements.rxRefresh.onclick();await buttonFor(f,'rxFields','Capture failsafe positions').onclick();await f.elements.confirm.onclick();assert(f.calls.some(c=>c.action==='command'&&c.status==='4'&&c.confirmed===undefined));
  const held=fixture();await settle();await held.elements.rxRefresh.onclick();stage(held,'rxFields','Incoming RC channel',4);held.radio.confirm=false;

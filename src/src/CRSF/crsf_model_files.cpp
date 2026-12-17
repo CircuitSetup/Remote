@@ -262,13 +262,16 @@ bool remoteDecodeTransfer(JsonVariantConst root,RemoteTransferKind kind,const Re
     if(kind==RemoteTransferKind::ModelProfile)return decodeModel(o,target,candidate,e);
     if(!keys(o,"format|schemaVersion|source|model|calibration|adcHysteresis|opMode|connectWiFi"))return remoteTransferFail(e,RemoteTransferCode::UnsupportedBehavior,"backup","Unsupported CRSF backup section");
     JsonObjectConst source=o["source"];if(!keys(source,"firmware|remoteId") || !source["firmware"].is<const char *>() || !source["remoteId"].is<uint32_t>())return remoteTransferFail(e,RemoteTransferCode::InvalidValue,"source","Invalid backup source");
-    if(!decodeModel(o["model"],target,candidate,e))return false;
+    JsonObjectConst model=o["model"];
+    if(model["format"]!="remote-model" || !integer(model["schemaVersion"],1,1,n))
+        return remoteTransferFail(e,RemoteTransferCode::UnsupportedSchema,"model","Unsupported backup model format or version");
     JsonArrayConst cal=o["calibration"];if(cal.size()!=4)return remoteTransferFail(e,RemoteTransferCode::InvalidValue,"calibration","Four complete raw-axis calibrations required");
     for(unsigned i=0;i<4;i++){JsonArrayConst a=cal[i];if(a.size()!=3 || !integer(a[0],-32768,32767,n))return remoteTransferFail(e,RemoteTransferCode::InvalidValue,"calibration","Invalid calibration");candidate.crsf.axisProfile[i].minimum=n;
         if(!integer(a[1],-32768,32767,n))return remoteTransferFail(e,RemoteTransferCode::InvalidValue,"calibration","Invalid calibration center");candidate.crsf.axisProfile[i].center=n;if(!integer(a[2],-32768,32767,n))return remoteTransferFail(e,RemoteTransferCode::InvalidValue,"calibration","Invalid calibration maximum");candidate.crsf.axisProfile[i].maximum=n;}
     if(!integer(o["adcHysteresis"],0,32,n))return remoteTransferFail(e,RemoteTransferCode::InvalidValue,"adcHysteresis","Invalid input filtering");candidate.crsf.adcHysteresis=n;
     if(!integer(o["opMode"],0,2,n) || !o["connectWiFi"].is<bool>())return remoteTransferFail(e,RemoteTransferCode::InvalidValue,"opMode","Invalid CRSF portal settings");candidate.settings.opMode[0]='0'+n;candidate.settings.opMode[1]=0;candidate.settings.crsfap[0]=o["connectWiFi"].as<bool>()?'1':'0';candidate.settings.crsfap[1]=0;
-    if(!elrsIsValidCrsfSettingsBlob(candidate.crsf))return remoteTransferFail(e,RemoteTransferCode::InvalidValue,"calibration","Invalid calibration, routing or model references");return true;
+    // Validate the model's deadbands against the restored calibration.
+    return decodeModel(model,target,candidate,e);
 }
 
 #endif

@@ -578,7 +578,7 @@ ELRSCrsfStatus ELRSCrsfCore::getStatus() const
     status.lastRawFrameLength = transportStatus.lastRawFrame.length;
     status.lastRawFrameCrcValid = transportStatus.lastRawFrame.crcValid;
     status.fakePowerOn = _fakePowerOn;
-    status.calibrating = (_calStage != CAL_IDLE);
+    status.calibrating = isCalibrating();
     status.selfTestActive = _selfTestActive;
     strncpy(status.moduleName, _moduleName, sizeof(status.moduleName) - 1);
     status.moduleName[sizeof(status.moduleName) - 1] = 0;
@@ -600,6 +600,8 @@ ELRSAxesResult ELRSCrsfCore::sampleAxes(ELRSCrsfHost &host, unsigned long now, b
     int16_t axes[ELRS_GIMBAL_AXIS_COUNT];
     uint32_t completedAt = 0;
     ELRSAxesRequest request = ELRS_AXES_POLL;
+    // A conversion latched before a service gap cannot establish fresh stick positions.
+    if(_axisSweepActive && (uint32_t)(now - _lastAxisAttemptAt) > CRSF_INPUT_STALE_MS) force = true;
     if(force || (!_axisSweepActive && (uint32_t)(now - _lastAxisAttemptAt) >= axisSampleIntervalMs(_config.transport.packetRateHz))) {
         request = force ? ELRS_AXES_RESTART : ELRS_AXES_START;
         _axisSweepActive = true;
@@ -622,8 +624,10 @@ ELRSAxesResult ELRSCrsfCore::sampleAxes(ELRSCrsfHost &host, unsigned long now, b
         return result;
     }
 
-    if(_haveGoodAxes && (uint32_t)(completedAt - _lastGoodAxesAt) > CRSF_INPUT_STALE_MS)
+    if(_haveGoodAxes && (uint32_t)(completedAt - _lastGoodAxesAt) > CRSF_INPUT_STALE_MS) {
         _throttleReady = false;
+        _haveStableAxes = false;
+    }
     for(int i = 0; i < ELRS_GIMBAL_AXIS_COUNT; i++) {
         _rawAxes[i] = axes[i];
         const ELRSInputAxisProfile &profile = _config.axisProfiles[i];
@@ -652,14 +656,18 @@ ELRSAxesResult ELRSCrsfCore::sampleAxes(ELRSCrsfHost &host, unsigned long now, b
     _lastGoodAxesAt = completedAt;
 
     const int16_t rawThrottle = host.rawThrottleSample();
-    const int centerDelta = (int)axes[AXIS_THROTTLE] - _config.axisProfiles[AXIS_THROTTLE].center;
-    const int rawCenterDelta = (int)rawThrottle - _config.axisProfiles[AXIS_THROTTLE].center;
-    const int centerBand = (_config.adcHysteresis > _config.axisProfiles[AXIS_THROTTLE].deadband)
-        ? _config.adcHysteresis : _config.axisProfiles[AXIS_THROTTLE].deadband;
-    if(!_throttleReady && !isCalibrating() && axes[AXIS_THROTTLE] >= 0 &&
-       axes[AXIS_THROTTLE] <= 2047 && rawThrottle >= 0 && rawThrottle <= 2047 &&
-       centerDelta >= -centerBand && centerDelta <= centerBand &&
-       rawCenterDelta >= -centerBand && rawCenterDelta <= centerBand) {
+    const auto &throttle = _config.axisProfiles[AXIS_THROTTLE];
+    const int centerBand = _config.adcHysteresis > throttle.deadband ? _config.adcHysteresis : throttle.deadband;
+    const auto centered = [&](int sample) {
+        const int delta = abs(sample - throttle.center);
+        const int idle = throttle.reverse ? throttle.maximum : throttle.minimum;
+        const int full = throttle.reverse ? throttle.minimum : throttle.maximum;
+        // On narrow calibrations the jitter band can overlap idle or full travel.
+        return !delta || (delta <= centerBand && delta < abs(sample - full) &&
+                          delta + _config.throttleIdleDeadband < abs(sample - idle));
+    };
+    if(!_throttleReady && !isCalibrating() && centered(axes[AXIS_THROTTLE]) && centered(rawThrottle)) {
+        _stableAxes[AXIS_THROTTLE] = axes[AXIS_THROTTLE];
         _throttleReady = true;
     }
 
@@ -1124,6 +1132,8 @@ void ELRSCrsfCore::applyMixes(unsigned long now, uint16_t switchStates)
             base[channel - 1] = (switchStates & ((uint16_t)1 << i)) ? ELRS_INPUT_US_MAX : ELRS_INPUT_US_MIN;
         }
     }
+    // A locked throttle is unavailable to comparisons, including inverted logical switches.
+    if(!_throttleReady) inputs.axesUs[AXIS_THROTTLE] = 0;
     const ELRSLogicResult logic = elrsEvaluateLogic(_config.logic, inputs);
     const ELRSMixResult mixed = elrsEvaluateMixes(_config.mixes, inputs, logic, base, claimed);
     for(uint8_t channel = 1; channel <= 16; channel++) {

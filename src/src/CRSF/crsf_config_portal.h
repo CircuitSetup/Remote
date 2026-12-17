@@ -170,13 +170,13 @@ static void remotePortalAction() {
     else if(action=="status")ok=config.readRadioStatus(id);
     else if(action=="read")ok=config.read(device,field,generation,id);
     else if(action=="write"){
-        if(!remotePortalUnsigned("confirmed",1,code)||code!=1 || !remotePortalUnsigned("type",9,type) || !remotePortalUnsigned("hash",UINT32_MAX,hash) || !remotePortalSigned("expected",expected) || !remotePortalSigned("value",value))goto invalid;
+        if(!remotePortalUnsigned("confirmed",1,code)||code!=1 || !remotePortalUnsigned("type",9,type) || !remotePortalUnsigned("hash",UINT32_MAX,hash) || !hash || !remotePortalSigned("expected",expected) || !remotePortalSigned("value",value))goto invalid;
         ELRSParameterValue before(type,expected),after(type,value);before.descriptorHash=hash;ok=config.write(device,field,generation,before,after,id);
     } else if(action=="command") {
         if(!remotePortalUnsigned("status",5,code)||(code!=1&&code!=4&&code!=5))goto invalid;
-        if(code==1){uint32_t confirmed;if(!remotePortalUnsigned("confirmed",1,confirmed)||confirmed!=1)goto invalid;}
+        if(code==1){uint32_t confirmed;if(!remotePortalUnsigned("confirmed",1,confirmed)||confirmed!=1||!remotePortalUnsigned("hash",UINT32_MAX,hash)||!hash)goto invalid;}
         else {if(!remotePortalUnsigned("operationId",UINT32_MAX,id)||id!=config.status().id){remotePortalError(409,"STALE_PREVIEW","operationId","Command ownership changed");return;}}
-        ok=config.command(device,field,generation,code,id);
+        ok=config.command(device,field,generation,code,id,hash);
     } else if(action=="model" || action=="assign") {if(!remotePortalUnsigned("modelId",63,code))goto invalid;ok=action=="model"?config.selectModel(code,generation,id):config.assignReceiver(device,code,generation,id);}
     else goto invalid;
     if(!ok){remotePortalError(409,"OPERATION_REJECTED","radio","Busy, stale, unsupported or unsafe operation");return;}

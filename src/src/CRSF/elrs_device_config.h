@@ -66,7 +66,7 @@ class ELRSDeviceConfig {
     bool readRadioStatus(uint32_t operationId);
     bool write(uint8_t device, uint8_t field, uint32_t generation,
                const ELRSParameterValue &expected, const ELRSParameterValue &value, uint32_t operationId);
-    bool command(uint8_t device, uint8_t field, uint32_t generation, uint8_t status, uint32_t operationId);
+    bool command(uint8_t device, uint8_t field, uint32_t generation, uint8_t status, uint32_t operationId, uint32_t hash = 0);
     bool selectModel(uint8_t modelId, uint32_t generation, uint32_t operationId);
     bool assignReceiver(uint8_t rxDevice, uint8_t modelId, uint32_t generation, uint32_t operationId);
     const ELRSOperationStatus &status() const { return _status; }

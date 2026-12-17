@@ -222,13 +222,10 @@ ELRSGimbalRouting elrsDefaultGimbalRouting()
 
 bool elrsIsValidInputAxisProfile(const ELRSInputAxisProfile &profile)
 {
-    return (profile.minimum >= 0) &&
-           (profile.center >= 0) &&
-           (profile.maximum >= 0) &&
-           (((profile.minimum < profile.center) &&
-             (profile.center < profile.maximum)) ||
-            ((profile.maximum < profile.center) &&
-             (profile.center < profile.minimum)));
+    const int low = profile.minimum < profile.maximum ? profile.minimum : profile.maximum;
+    const int high = profile.minimum < profile.maximum ? profile.maximum : profile.minimum;
+    return low >= 0 && high <= 2047 &&
+           low + profile.deadband < profile.center && profile.center + profile.deadband < high;
 }
 
 ELRSInputAxisProfile elrsSanitizeInputAxisProfile(const ELRSInputAxisProfile &profile)
@@ -357,10 +354,10 @@ ELRSLogicResult elrsEvaluateLogic(const ELRSLogicConfig &config, const ELRSLogic
         if(!r.function) continue;
         bool state, a, b;
         if(r.function <= 2) {
-            if(!inputs.axesValid) continue;
+            const int16_t us = inputs.axesUs[r.sourceA - 1];
+            if(!inputs.axesValid || us < ELRS_INPUT_US_MIN || us > ELRS_INPUT_US_MAX) continue;
             const int16_t threshold = 1500 + 5 * r.threshold;
-            state = r.function == 1 ? inputs.axesUs[r.sourceA - 1] > threshold
-                                    : inputs.axesUs[r.sourceA - 1] < threshold;
+            state = r.function == 1 ? us > threshold : us < threshold;
         } else {
             if(!readBooleanSource(r.sourceA, inputs, result, a) ||
                !readBooleanSource(r.sourceB, inputs, result, b)) continue;

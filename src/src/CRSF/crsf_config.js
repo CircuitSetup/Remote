@@ -24,7 +24,7 @@ if(typeof document!=='undefined'){
  }
  function one(list,key,value){const matches=list.filter(p=>p[key]===value);return matches.length===1?matches[0]:null;}
  function clearDrafts(address){for(const[k,d]of drafts)if(d.p.device===address)drafts.delete(k);}
- function stage(p,input,label){const value=number(input);if(value===p.value)drafts.delete(key(p));else drafts.set(key(p),{p:{...p},value,label});enable();}
+ function stage(p,input,label,output){const value=number(input);if(value===p.value)drafts.delete(key(p));else drafts.set(key(p),{p:{...p},value,label,output});enable();}
  async function api(path,values=null){const headers=nonce?{'X-Remote-Nonce':nonce}:{},o={headers,credentials:'same-origin',cache:'no-store'};if(values){o.method='POST';o.body=values instanceof FormData?values:new URLSearchParams(values);}for(let attempt=0;;attempt++){let response,r;try{response=await fetch('/remote/'+path,o);r=await response.json();}catch(e){if(values){const error=new Error(e.message||'Request failed');error.transport=true;throw error;}if(!['operation','devices'].includes(path)||attempt)throw e;continue;}if(!response.ok)throw Error((r.code||'REQUEST_FAILED')+' '+(r.path||'')+': '+(r.message||'Rejected'));return r;}}
  async function renewSession(){const previous=nonce,s=await api('session',{});nonce=s.nonce;const replaced=!!previous&&previous!==nonce;if(replaced){menus={};roster=[];modelId=null;drafts.clear();clearOperation();clearPreview();renderViews();}return replaced;}
  async function guarded(fn){if(busy)return;busy=true;enable();try{if(await renewSession()){message('Session changed. Refresh before saving.',true);return;}await fn();}catch(e){clearPreview();message(e.message,true);}finally{busy=false;enable();}}
@@ -60,7 +60,9 @@ if(typeof document!=='undefined'){
   try{
    for(const d of edits){let p=d.p;
     if(d.model){await run('model',{generation:owner(238).generation,modelId:d.value});await devices(false,true);if(modelId!==d.value)throw Error('TX profile readback unverified');}
-    else{if(p.generation!==owner(p.device)?.generation){const latest=await read({...p,generation:owner(p.device)?.generation});if(!descriptorMatches({...p,generation:latest.generation},latest)||!editableField(latest))throw Error(d.label+' changed; refresh before saving');p=latest;}await change(p,d.value);}
+    else{if(p.generation!==owner(p.device)?.generation){const latest=await read({...p,generation:owner(p.device)?.generation});if(!descriptorMatches({...p,generation:latest.generation},latest)||!editableField(latest))throw Error(d.label+' changed; refresh before saving');p=latest;}
+     if(d.output){const output={...d.output,generation:p.generation};if(!descriptorMatches(output,await read(output)))throw Error('Physical PWM output changed; refresh before saving');}
+     await change(p,d.value);}
     drafts.delete(key(d.p));saved++;
    }
   }catch(e){if(edits[saved])edits[saved].uncertain=true;renderViews();throw Error('Saved '+saved+' of '+edits.length+' radio changes. '+e.message);}
@@ -71,12 +73,12 @@ if(typeof document!=='undefined'){
   if(p?.hidden)return;const row=document.createElement('div'),title=document.createElement('strong');title.textContent=label;row.append(title);target.append(row);const info=document.createElement('p');info.textContent=help;row.append(info);
   if(!p){info.textContent+=(info.textContent?' ':'')+'Unavailable. Refresh if supported.';return;}
   if(p.type===11)return;
-  const output=one(fields(236),'name','Output Ch'),inputContext=p.device!==236||p.name!=='Input Ch'||(output&&!output.hidden),canEdit=editableField(p)&&inputContext;
+  const output=one(fields(236),'name','Output Ch'),needsOutput=p.device===236&&(['Input Ch','Output Mode','Invert'].includes(p.name)||output&&p.name==='Protocol'),canEdit=editableField(p)&&(!needsOutput||output&&!output.hidden);
   const note=document.createElement('small');note.textContent=p.type===13?p.info||'Device command.':'Verified value: '+([10,12].includes(p.type)?p.info??'':p.type===9?choiceOptions(p)[p.value]?.label??'(unavailable)':p.value)+' '+(p.unit||'');row.append(note);
   if(canEdit){const choices=prefix?channelOptions(p,prefix):p.type===9?choiceOptions(p):null;if(choices&&!choices.length){note.textContent='Unsupported range.';return;}const input=document.createElement(choices?'select':'input');input.setAttribute('aria-label',label);if(choices)for(const o of choices){const opt=new Option(o.label||'(unavailable)',o.value);opt.disabled=o.disabled;input.add(opt);}else{input.type='number';input.min=p.minimum;input.max=p.maximum;input.step=1;}input.value=drafts.get(key(p))?.value??p.value;row.append(input);
    if(p.device===236&&p.name==='Output Ch')input.onchange=()=>guarded(async()=>{const value=number(input);if(pending(236).length){if(!confirm('Discard unsaved receiver changes and switch output?')){input.value=p.value;return;}clearDrafts(236);}const latest=await read(p);if(!descriptorMatches(p,latest))throw Error('Output selector changed; refresh required');await run('status');await change(p,value);if(!await loadMenu(owner(236)))throw Error('Output readback incomplete; refresh');message('Output loaded.');});
-   else input.oninput=()=>stage(p,input,label);
-  }else if(p.type===13&&p.commandAllowed){const start=document.createElement('button');start.type='button';start.textContent=p.name==='Set Failsafe Pos'?'Capture failsafe positions':'Start '+label;start.onclick=()=>guarded(async()=>{if(pending().length)throw Error('Save pending radio settings first');if(!confirm(p.name==='Set Failsafe Pos'?'Store current positions for all configured PWM outputs as failsafe?':'Start '+label+'?'))return;const latest=await read(p);if(!descriptorMatches(p,latest)||!latest.commandAllowed)throw Error('Command changed; refresh required');await run('status');await run('command',{device:p.device,field:p.field,generation:p.generation,status:1,confirmed:1});});row.append(start);}
+   else input.oninput=()=>stage(p,input,label,needsOutput?output:null);
+  }else if(p.type===13&&p.commandAllowed){const start=document.createElement('button');start.type='button';start.textContent=p.name==='Set Failsafe Pos'?'Capture failsafe positions':'Start '+label;start.onclick=()=>guarded(async()=>{if(pending().length)throw Error('Save pending radio settings first');if(!confirm(p.name==='Set Failsafe Pos'?'Store current positions for all configured PWM outputs as failsafe?':'Start '+label+'?'))return;const latest=await read(p);if(!descriptorMatches(p,latest)||!latest.commandAllowed)throw Error('Command changed; refresh required');await run('status');await run('command',{device:p.device,field:p.field,generation:p.generation,hash:latest.hash,status:1,confirmed:1});});row.append(start);}
   else{const unavailable=document.createElement('small');unavailable.textContent='Read only or unsupported.';row.append(unavailable);}
  }
  function renderViews(){

@@ -3104,6 +3104,65 @@ static void test_readback_rejection_is_not_success()
     }
 }
 
+static void test_write_requires_same_descriptor_on_readback()
+{
+    for(auto reply : {makeTextSelectionEntryFrame(1, "Dynamic", "250;2000", 1, 1),
+                      makeTextSelectionEntryFrame(1, "Max Power", "250;500", 1, 1),
+                      makeTextSelectionEntryFrame(1, "Max Power", "250;2000", 1, 1, "W")}) {
+        FakeHost host; ELRSCrsfTransport transport; ELRSDeviceConfig device;
+        auto expected = preparePowerWrite(device, transport, host);
+        feedRadioStatus(device, 700);
+        TEST_ASSERT_TRUE(device.write(0xEE, 1, expected.generation, expected.value, ELRSParameterValue(9, 1), 3));
+        deviceStep(device, transport, host, 800, maintenanceSafety());
+        TEST_ASSERT_TRUE(feedDevice(device, makeTextSelectionEntryFrame(1, "Max Power", "250;2000", 0, 1), 801));
+        deviceStep(device, transport, host, 900, maintenanceSafety());
+        deviceStep(device, transport, host, 1000, maintenanceSafety());
+        TEST_ASSERT_FALSE(feedDevice(device, reply, 1001));
+        TEST_ASSERT_EQUAL((int)ELRSOperationState::OutcomeUnknown, (int)device.status().state);
+    }
+}
+
+static void test_profile_selection_rejects_repurposed_field()
+{
+    for(bool beforeWrite : {true, false}) {
+        FakeHost host; ELRSCrsfTransport transport; ELRSDeviceConfig device;
+        discoverDevice(device, transport, host);
+        const auto generation = device.deviceAt(0)->generation;
+        TEST_ASSERT_TRUE(device.read(0xEE, 1, generation, 2));
+        deviceStep(device, transport, host, 600);
+        TEST_ASSERT_TRUE(feedDevice(device, modelMatchEntry(7), 601));
+        feedRadioStatus(device, 700);
+        TEST_ASSERT_TRUE(device.selectModel(8, generation, 3));
+        deviceStep(device, transport, host, 800, maintenanceSafety());
+        auto changed = makeTextSelectionEntryFrame(1, "Dynamic", "Off;On", 0, 1, " (ID: 8)");
+        if(!beforeWrite) {
+            TEST_ASSERT_TRUE(feedDevice(device, modelMatchEntry(7), 801));
+            deviceStep(device, transport, host, 900, maintenanceSafety());
+            TEST_ASSERT_FALSE(device.modelIdKnown());
+            deviceStep(device, transport, host, 1000, maintenanceSafety());
+        }
+        TEST_ASSERT_FALSE(feedDevice(device, changed, beforeWrite ? 801 : 1001));
+        TEST_ASSERT_FALSE(device.modelIdKnown());
+        TEST_ASSERT_FALSE(device.busy());
+        if(!beforeWrite) TEST_ASSERT_EQUAL((int)ELRSOperationState::OutcomeUnknown, (int)device.status().state);
+    }
+}
+
+static void test_failed_profile_refresh_invalidates_previous_id()
+{
+    FakeHost host; ELRSCrsfTransport transport; ELRSDeviceConfig device;
+    discoverDevice(device, transport, host);
+    const auto generation = device.deviceAt(0)->generation;
+    TEST_ASSERT_TRUE(device.read(0xEE, 1, generation, 2));
+    deviceStep(device, transport, host, 600);
+    TEST_ASSERT_TRUE(feedDevice(device, modelMatchEntry(7), 601));
+    TEST_ASSERT_TRUE(device.modelIdKnown());
+    TEST_ASSERT_TRUE(device.read(0xEE, 1, generation, 3));
+    deviceStep(device, transport, host, 700);
+    TEST_ASSERT_FALSE(feedDevice(device, makeParameterChunkFrame(1, 0, {0, 9, 'M'}), 701));
+    TEST_ASSERT_FALSE(device.modelIdKnown());
+}
+
 static void test_id_63_allowed_64_rejected()
 {
     FakeHost host;
@@ -3306,6 +3365,24 @@ static void prepareCommand(ELRSDeviceConfig &device, ELRSCrsfTransport &transpor
     deviceStep(device, transport, host, 900, maintenanceSafety());
 }
 
+static void test_command_cannot_change_between_confirmation_and_send()
+{
+    FakeHost host; ELRSCrsfTransport transport; ELRSDeviceConfig device;
+    discoverDevice(device, transport, host);
+    const auto generation = device.deviceAt(0)->generation;
+    TEST_ASSERT_TRUE(device.read(0xEE, 1, generation, 2));
+    deviceStep(device, transport, host, 600);
+    TEST_ASSERT_TRUE(feedDevice(device, commandEntry("Enable WiFi", 0), 601));
+    const auto hash = device.parameter()->value.descriptorHash;
+    feedRadioStatus(device, 700);
+    TEST_ASSERT_TRUE(device.command(0xEE, 1, generation, 1, 3, hash));
+    deviceStep(device, transport, host, 800, maintenanceSafety());
+    TEST_ASSERT_FALSE(device.command(0xEE, 1, generation, 5, 3));
+    TEST_ASSERT_FALSE(feedDevice(device, commandEntry("Bind", 0), 801));
+    deviceStep(device, transport, host, 900, maintenanceSafety());
+    TEST_ASSERT_EQUAL_INT(0, countWrittenFrameType(host, 0x2D));
+}
+
 static void test_command_confirmation_query_and_cancel_are_distinct()
 {
     FakeHost host;
@@ -3452,7 +3529,7 @@ static void test_serial_mode_refreshes_sibling_outputs()
     TEST_ASSERT_FALSE(device.read(0xEC, 2, expected.generation, 4));
 }
 
-enum class ReceiverReadback { Verified, InvalidField, InvalidValue };
+enum class ReceiverReadback { Verified, InvalidField, InvalidValue, SwappedOptions };
 
 static void checkReceiverAssignment(const char *name, uint8_t type, const char *value, ReceiverReadback expected)
 {
@@ -3475,7 +3552,14 @@ static void checkReceiverAssignment(const char *name, uint8_t type, const char *
     feedDevice(device, info, 701);
     feedRadioStatus(device, 750, 5);
     TEST_ASSERT_TRUE(device.assignReceiver(0xEC, 7, device.deviceAt(1)->generation, 4));
-    deviceStep(device, transport, host, 800, maintenanceSafety()); feedDevice(device, model, 801);
+    deviceStep(device, transport, host, 800, maintenanceSafety());
+    if(expected == ReceiverReadback::SwappedOptions) {
+        auto swapped = makeTextSelectionEntryFrame(1, "Model Match", "On;Off", 0, 1, unit);
+        TEST_ASSERT_FALSE(feedDevice(device, swapped, 801));
+        TEST_ASSERT_FALSE(device.busy());
+        return;
+    }
+    feedDevice(device, model, 801);
     deviceStep(device, transport, host, 900, maintenanceSafety());
     TEST_ASSERT_EQUAL_HEX8(0x2D, host.writes.back()[2]);
     TEST_ASSERT_EQUAL_HEX8(0xEE, host.writes.back()[3]);
@@ -3509,6 +3593,7 @@ static void test_assign_rx_id_does_not_write_info_field()
 
 static void test_receiver_assignment_rejects_repurposed_field()
 {
+    checkReceiverAssignment("Model Id", 12, "7", ReceiverReadback::SwappedOptions);
     checkReceiverAssignment("Status", 12, "7", ReceiverReadback::InvalidField);
 }
 
@@ -6094,6 +6179,42 @@ static void test_throttle_lock_uses_profile_center_and_protects_mix_outputs()
     }
 }
 
+static void test_jitter_tolerance_cannot_unlock_throttle_at_an_endpoint()
+{
+    for(bool reverse : {false, true}) for(int sample : {1000, 1001, 1009, 1011, 1019, 1020}) {
+        FakeHost host; ELRSCrsfCore core; auto config = defaultConfig();
+        config.axisProfiles[AXIS_THROTTLE] = {1000, 1010, 1020, (uint16_t)reverse, 0, 0};
+        config.adcHysteresis = 32;
+        config.throttleIdleDeadband = 32;
+        if(sample == (reverse ? 1009 : 1011)) continue; // Only one side has an idle band.
+        host.axes[AXIS_THROTTLE] = sample;
+        TEST_ASSERT_TRUE(beginAt(core, host, config, 0, 0));
+        TEST_ASSERT_FALSE(core.throttleReady());
+        TEST_ASSERT_EQUAL_UINT16(992, core.channelAt(2));
+        host.axes[AXIS_THROTTLE] = 1010;
+        loopAt(core, host, 20, 20000);
+        TEST_ASSERT_TRUE(core.throttleReady());
+        TEST_ASSERT_EQUAL_UINT16(992, core.channelAt(2));
+    }
+}
+
+static void test_locked_throttle_cannot_activate_logical_switches()
+{
+    FakeHost host; ELRSCrsfCore core; auto config = defaultConfig();
+    config.logic.rules[0] = {1, 4, 0, 50, 0};
+    config.mixes.lines[0] = {9, 145, 0, 100, 0, 2}; // !L01
+    config.mixes.lines[1] = {10, 25, 145, 100, 0, 2};
+    host.axes[AXIS_THROTTLE] = 2047;
+    TEST_ASSERT_TRUE(beginAt(core, host, config, 0, 0));
+    TEST_ASSERT_FALSE(core.throttleReady());
+    TEST_ASSERT_EQUAL_UINT16(172, core.channelAt(8));
+    TEST_ASSERT_EQUAL_UINT16(172, core.channelAt(9));
+    host.axes[AXIS_THROTTLE] = 1024;
+    loopAt(core, host, 20, 20000);
+    TEST_ASSERT_EQUAL_UINT16(1811, core.channelAt(8));
+    TEST_ASSERT_EQUAL_UINT16(1811, core.channelAt(9));
+}
+
 static void test_throttle_relocks_after_service_gap_until_center_recovered()
 {
     FakeHost host; ELRSCrsfCore core; auto config = defaultConfig();
@@ -6343,6 +6464,8 @@ int main(int argc, char **argv)
     RUN_TEST(test_throttle_stays_neutral_until_calibrated_center);
     RUN_TEST(test_throttle_unlock_requires_raw_and_filtered_center);
     RUN_TEST(test_throttle_lock_uses_profile_center_and_protects_mix_outputs);
+    RUN_TEST(test_locked_throttle_cannot_activate_logical_switches);
+    RUN_TEST(test_jitter_tolerance_cannot_unlock_throttle_at_an_endpoint);
     RUN_TEST(test_throttle_relocks_after_service_gap_until_center_recovered);
     RUN_TEST(test_throttle_self_test_keeps_direct_mixes_neutral_while_locked);
     RUN_TEST(test_mix_weight_offset_order_and_limits);
@@ -6502,6 +6625,9 @@ int main(int argc, char **argv)
     RUN_TEST(test_unsafe_transition_cancels_unsent_write);
     RUN_TEST(test_core_rechecks_fresh_radio_status_before_mutation_tx);
     RUN_TEST(test_readback_rejection_is_not_success);
+    RUN_TEST(test_write_requires_same_descriptor_on_readback);
+    RUN_TEST(test_profile_selection_rejects_repurposed_field);
+    RUN_TEST(test_failed_profile_refresh_invalidates_previous_id);
     RUN_TEST(test_id_63_allowed_64_rejected);
     RUN_TEST(test_module_swap_invalidates_pending_write);
     RUN_TEST(test_module_swap_invalidates_cached_model_id);
@@ -6512,6 +6638,7 @@ int main(int argc, char **argv)
     RUN_TEST(test_non_elrs_device_cannot_supply_elrs_safety_status);
     RUN_TEST(test_scalar_power_never_matches_a_composite_power_option);
     RUN_TEST(test_command_confirmation_query_and_cancel_are_distinct);
+    RUN_TEST(test_command_cannot_change_between_confirmation_and_send);
     RUN_TEST(test_duplicate_descriptor_cannot_complete_unsent_command);
     RUN_TEST(test_duplicate_descriptor_cannot_reject_unsent_write);
     RUN_TEST(test_command_lost_ack_does_not_repeat_start);
