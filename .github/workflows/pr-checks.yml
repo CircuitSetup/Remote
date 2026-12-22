@@ -1,0 +1,113 @@
+name: PR checks
+
+on: pull_request
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  PLATFORMIO_VERSION: "6.1.19"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  firmware:
+    name: ESP32 firmware (${{ matrix.mode }})
+    runs-on: windows-2025
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: CRSF
+          - mode: Legacy
+            unflags: -DHAVE_CRSF
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "platformio==$PLATFORMIO_VERSION"
+      - name: Build firmware
+        env:
+          PLATFORMIO_BUILD_UNFLAGS: ${{ matrix.unflags }}
+        run: pio run -e esp32dev
+      - name: Check generated headers and firmware size limits
+        if: matrix.mode == 'CRSF'
+        run: |
+          git diff --exit-code -- src/remote_click_compressed.h src/src/CRSF/crsf_config_ui.h
+          python test/check_crsf_capacity.py \
+            --candidate-bin .pio/build/esp32dev/firmware.bin \
+            --candidate-elf .pio/build/esp32dev/firmware.elf \
+            --asset-header src/src/CRSF/crsf_config_ui.h
+
+  tests:
+    name: Native, portal and audio tests
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - run: python -m pip install "platformio==$PLATFORMIO_VERSION" -r tools/model_import_requirements.txt
+      - name: Run native ELRS suite
+        run: pio test -e native_elrs
+      - name: Use the native suite's MinGW compiler
+        shell: pwsh
+        run: '"$HOME\.platformio\packages\toolchain-gccmingw32\bin" >> $env:GITHUB_PATH'
+      - name: Resolve ESP32 framework and ArduinoJson headers
+        run: pio run -e esp32dev -t compiledb
+      - name: Test inputs, local controls and networking
+        run: |
+          python test/check_crsf_guards.py
+          python test/check_crsf_adc.py
+          python test/check_crsf_local_inputs.py
+          python test/check_crsf_local_actions.py
+          python test/check_crsf_network.py
+          python test/check_crsf_http.py
+          python test/check_crsf_portal_http.py
+      - name: Test settings and rendered portal controls
+        env:
+          CRSF_SWITCH_PREVIEW: routing.html
+          CRSF_LOGIC_PREVIEW: logic.html
+          CRSF_DISPLAY_PREVIEW: display.html
+        run: |
+          python test/check_portal_save.py
+          python test/check_crsf_settings.py
+          python test/check_crsf_display.py
+          node test/check_crsf_routing.js routing.html
+          node test/check_crsf_logic.js logic.html
+          node test/check_crsf_display.js display.html
+          node test/check_crsf_device_flow.js
+          node test/check_crsf_device_ui.js
+          node test/check_crsf_polling.js
+      - name: Test model imports, backups and radio settings
+        run: |
+          python test/check_model_converter.py
+          python test/check_crsf_imports.py
+          python test/check_crsf_restore.py
+          python test/check_crsf_save_preferences.py
+          python test/check_crsf_save_roundtrip.py
+          python test/check_radio_snapshot.py
+      - name: Test audio, uploads and capacity checks
+        run: |
+          python test/check_click_audio.py
+          python test/check_time_travel_audio.py
+          python test/native_audio/check_mp3_decode.py
+          python test/native_audio/check_upload_response.py
+          python test/test_crsf_capacity.py

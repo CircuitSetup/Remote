@@ -262,7 +262,7 @@ Your replacements need to be put in the root (top-most) directory of the SD card
 The firmware supports some additional user-provided sound effects, which it will load from the SD card. If the respective file is present, it will be used. If that file is absent, no sound will be played.
 
 - "poweroff.mp3": Played when the Remote is (fake)-powered off.
-- "brakeoff.mp3": Played when the brake is switched off.
+- "brakeoff.mp3" plays when STOP is switched off unless [the same chirp is enabled for both positions](#-play-the-same-chirp-when-switching-stop-on-and-off).
 - "key1.mp3" - "key9.mp3": Will be played upon pressing the respective [button](#user-buttons) (except key9), and commands from the [TCD's keypad](#tcd-remote-command-reference) or [HA/MQTT](#control-the-remote-via-mqtt)
 - "key1l.mp3" - "key9l.mp3": Will be played upon long-pressing the respective [button](#user-buttons) (except key9). Naturally, this only works for momentary buttons, not maintained switches. Those sounds also play on commands from the [TCD's keypad](#tcd-remote-command-reference) or [HA/MQTT](#control-the-remote-via-mqtt).
 
@@ -825,6 +825,10 @@ In movie mode, acceleration changes with speed. At lower speeds, it is faster, a
 
 In linear mode, the acceleration curve is a straight line, ie the time between each mph is the same.
 
+##### &#9193; Double speedometer acceleration under throttle
+
+Check this to reach 88 mph in half the usual time at the same throttle position. It works in both linear and movie modes, including auto throttle. Deceleration, coasting, scripted time travel, and radio channel output stay unchanged. This option is off by default.
+
 ##### &#9193; Play throttle-up sound on throttle-up
 
 This option selects whether the "throttle up" sound is played only at speed 0, or whenever the throttle lever is moved up from neutral, regardless of current speed.
@@ -832,6 +836,10 @@ This option selects whether the "throttle up" sound is played only at speed 0, o
 ##### &#9193; Play acceleration 'click' sound
 
 Check this to play a click sound for each "mph" while accelerating. Uncheck to stay mute. Note that the click is only played when accelerating, not with reducing speed.
+
+##### &#9193; Play the same chirp when switching STOP on and off
+
+Check this to play `brakeon.mp3` in both directions, including any replacement on the SD card. By default, switching STOP off is silent unless the SD card contains `brakeoff.mp3`.
 
 ##### &#9193; Play TCD-alarm sounds
 

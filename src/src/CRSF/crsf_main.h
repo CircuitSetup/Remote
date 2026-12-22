@@ -147,10 +147,7 @@ static void processCRSFLocalSwitches(uint16_t states, uint16_t validMask)
     if(isBrakeKeyChange) {
         isBrakeKeyChange = false;
         triggerCompleteUpdate = true;
-        if(powerState) {
-            if(isBrakeKeyPressed) play_file(brakeOnSnd, PA_ALLOWSD|PA_DYNVOL);
-            else if(haveBOFFsnd) play_file(brakeOffSnd, PA_ALLOWSD|PA_DYNVOL);
-        }
+        if(powerState) playBrakeSound(isBrakeKeyPressed);
     }
 
     if(!(validMask & (1 << 2))) isbuttonAKeyChange = false;

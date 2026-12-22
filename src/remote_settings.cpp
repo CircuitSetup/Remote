@@ -773,8 +773,10 @@ static bool read_settings(File configFile, int cfgReadCount)
 
         wd |= CopyCBParm(json["at"], settings.autoThrottle, DEF_AT);
         wd |= CopyCBParm(json["coast"], settings.coast, DEF_COAST);
+        wd |= CopyCBParm(json["fastAccel"], settings.fastAccel, DEF_FAST_ACCEL);
         wd |= CopyCBParm(json["pTUT"], settings.playTUT, DEF_TUT);
         wd |= CopyCBParm(json["playClick"], settings.playClick, DEF_PLAY_CLK);
+        wd |= CopyCBParm(json["stopChirp"], settings.stopChirp, DEF_STOP_CHIRP);
         wd |= CopyCBParm(json["playALsnd"], settings.playALsnd, DEF_PLAY_ALM_SND);
         
         wd |= CopyTextParm(json["tcdIP"], settings.tcdIP, sizeof(settings.tcdIP));
@@ -867,8 +869,10 @@ void write_settings()
 
     json["at"] = (const char *)settings.autoThrottle;
     json["coast"] = (const char *)settings.coast;
+    json["fastAccel"] = (const char *)settings.fastAccel;
     json["pTUT"] = (const char *)settings.playTUT;
     json["playClick"] = (const char *)settings.playClick;
+    json["stopChirp"] = (const char *)settings.stopChirp;
     json["playALsnd"] = (const char *)settings.playALsnd;
     
     json["tcdIP"] = (const char *)settings.tcdIP;

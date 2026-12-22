@@ -154,8 +154,10 @@ void   freeUploadFileNames();
 #define DEF_COAST           0     // Engine braking / coasting
 #define DEF_AT              0     // Auto-throttle: Default off
 #define DEF_MOV_MD          1     // 1: movie-accurate accel pace, 0: linear and faster
+#define DEF_FAST_ACCEL      0     // Double forward throttle acceleration
 #define DEF_TUT             0     // 0: Play throttle-up sound only when speed is 0; 1: any time when throttle is pushed up
 #define DEF_PLAY_CLK        1     // 1: Play accel-clicks, 0: Do not
+#define DEF_STOP_CHIRP      0     // Use the STOP on sound on release
 #define DEF_PLAY_ALM_SND    0     // 1: Play TCD-alarm sound, 0: do not
 #define DEF_DISP_TCDS       0     // 1: Display TCD speed (GPS, RotEnc) when fake-off, 0: Do not
 #define DEF_BRI             15    // Default display brightness
@@ -215,8 +217,10 @@ struct Settings {
 
     char autoThrottle[2]    = MS(DEF_AT);
     char coast[2]           = MS(DEF_COAST);
+    char fastAccel[2]       = MS(DEF_FAST_ACCEL);
     char playTUT[2]         = MS(DEF_TUT);
     char playClick[2]       = MS(DEF_PLAY_CLK);
+    char stopChirp[2]       = MS(DEF_STOP_CHIRP);
     char playALsnd[2]       = MS(DEF_PLAY_ALM_SND);
 
     char tcdIP[32]          = DEF_TCD_IP;

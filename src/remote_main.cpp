@@ -573,6 +573,15 @@ static void bttfn_remote_send_combined(bool powerstate, bool brakestate, uint8_t
 static void bttfn_setup();
 static void bttfn_loop_quick();
 
+static void playBrakeSound(bool on)
+{
+    if(on || evalBool(settings.stopChirp)) {
+        play_file(brakeOnSnd, PA_ALLOWSD|PA_DYNVOL);
+    } else if(haveBOFFsnd) {
+        play_file(brakeOffSnd, PA_ALLOWSD|PA_DYNVOL);
+    }
+}
+
 #ifdef HAVE_CRSF
 #include "src/CRSF/crsf_main.h"
 #endif
@@ -1268,13 +1277,7 @@ void main_loop()
             bttfn_remote_send_combined(powerState, brakeState, currSpeed);
             sendBootStatus = false;
 
-            if(!(csf & CSF_TT)) {
-                if(brakeState) {
-                    play_file(brakeOnSnd, PA_ALLOWSD|PA_DYNVOL);
-                } else if(haveBOFFsnd) {
-                    play_file(brakeOffSnd, PA_ALLOWSD|PA_DYNVOL);
-                }
-            }
+            if(!(csf & CSF_TT)) playBrakeSound(brakeState);
         }
     }
 
@@ -1801,7 +1804,9 @@ void main_loop()
                             }
                             csf |= CSF_TUFIRST;
                         }
-                        currSpeedF += accelStep;
+                        // The scripted time travel count-up must stay in sync with its audio.
+                        const bool fast = !(csf & CSF_INTP0) && evalBool(settings.fastAccel);
+                        currSpeedF += fast ? 2 * accelStep : accelStep;
                         if(currSpeedF >= 880) {
                             currSpeedF = 880;
                             csf &= ~CSF_KEEPCOUNTING;
