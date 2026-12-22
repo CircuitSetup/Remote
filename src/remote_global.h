@@ -15,8 +15,8 @@
  ***                          Version Strings                          ***
  *************************************************************************/
 
-#define RM_VERSION_REV "V1.27"              // Do NOT change format.
-#define REMOTE_VERSION_EXTRA "SEP202026"
+#define RM_VERSION_REV "V1.28"              // Do NOT change format.
+#define REMOTE_VERSION_EXTRA "DEC222026"
 
 /*************************************************************************
  ***             Configuration for hardware/peripherals                ***
