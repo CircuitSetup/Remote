@@ -326,8 +326,10 @@ WiFiManagerParameter custom_hsel("<datalist id='tcdh'><option value='timecircuit
 WiFiManagerParameter custom_at("Auto throttle<br><span>Accleration will continue on trottle release. Has precedence over Coasting.</span>", settings.autoThrottle, "class='mt5' style='margin-bottom:5px;'", WFM_LABEL_AFTER|WFM_IS_CHKBOX|WFM_SECTS_HEAD);
 WiFiManagerParameter custom_coast("Coasting when throttle in neutral", settings.coast, "", WFM_LABEL_AFTER|WFM_IS_CHKBOX);
 WiFiManagerParameter custom_sStrict("Movie-like acceleration<br><span>Check to set the acceleration pace to what is shown in the movie. This slows down acceleration at higher speeds.</span>", settings.movieMode, "class='mb0'", WFM_LABEL_AFTER|WFM_IS_CHKBOX);
+WiFiManagerParameter custom_fastAccel("Double speedometer acceleration under throttle", settings.fastAccel, "", WFM_LABEL_AFTER|WFM_IS_CHKBOX);
 WiFiManagerParameter custom_tut(wmBuildTUT);
 WiFiManagerParameter custom_playclick("Play acceleration 'click' sound", settings.playClick, "", WFM_LABEL_AFTER|WFM_IS_CHKBOX);
+WiFiManagerParameter custom_stopChirp("Play the same chirp when switching STOP on and off", settings.stopChirp, "", WFM_LABEL_AFTER|WFM_IS_CHKBOX);
 WiFiManagerParameter custom_playALSnd("Play TCD-alarm sound", settings.playALsnd, "", WFM_LABEL_AFTER|WFM_IS_CHKBOX);
 WiFiManagerParameter custom_dTCDS("Display TCD speed when Fake-Power is off", settings.dtcds, "class='mb10'", WFM_LABEL_AFTER|WFM_IS_CHKBOX);
 
@@ -606,11 +608,13 @@ void wifi_setup()
 
       &custom_hsel,
       
-      &custom_at,             // 6
+      &custom_at,             // 9
       &custom_coast,
       &custom_sStrict,
+      &custom_fastAccel,
       &custom_tut,
       &custom_playclick,
+      &custom_stopChirp,
       &custom_playALSnd,
       &custom_dTCDS,
   
@@ -1160,7 +1164,9 @@ void wifi_loop()
             updateVisMode();
             saveAllTerCP();
 
+            evalCB(settings.fastAccel, &custom_fastAccel);
             evalCB(settings.playClick, &custom_playclick);
+            evalCB(settings.stopChirp, &custom_stopChirp);
             evalCB(settings.playALsnd, &custom_playALSnd);
 
             strcpytrim(settings.tcdIP, custom_tcdIP.getValue());

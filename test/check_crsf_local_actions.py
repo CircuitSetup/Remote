@@ -31,18 +31,22 @@ def block(source, start):
 
 
 STUBS = r'''
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <string>
 #include <cstring>
 #include <vector>
+using std::max;
 #define HAVE_CRSF
 #define HAVE_MQTT
 #define ALLOW_DIS_UB
 #define PACK_SIZE 8
 #define CSF_OFF 1
 #define CSF_TCDINP0 2
+#define CSF_INTP0 8
+#define CSF_TUFIRST 0x2000
 #define CSF_TT 16
 #define CSF_CALIBMD 32
 #define CSF_KEEPCOUNTING 64
@@ -98,7 +102,11 @@ bool isFPBKeyChange = false, isFPBKeyPressed = false, isBrakeKeyChange = false, 
 bool isbutPackKeyChange[8] = {}, isbutPackKeyPressed[8] = {}, isbutPackKeyLongPressed[8] = {};
 bool buttonPackMomentary[8] = {}, buttonPackMtOnOnly[8] = {};
 int MQTTbuttonOnLen[8] = {2}, MQTTbuttonOffLen[8] = {3};
-struct { const char *mqttbt[8] = {"topic"}; const char *mqttbo[8] = {"ON"}; const char *mqttbf[8] = {"OFF"}; } settings;
+struct {
+    const char *mqttbt[8] = {"topic"}, *mqttbo[8] = {"ON"}, *mqttbf[8] = {"OFF"};
+    char stopChirp[2] = "0", fastAccel[2] = "0";
+} settings;
+bool evalBool(char *s) { return *s != '0'; }
 struct { bool mpShuffle = false; } aud_state;
 std::vector<std::string> sounds, messages;
 int prevCount = 0, nextCount = 0, stopCount = 0, playCount = 0, audioStops = 0;
@@ -171,7 +179,12 @@ struct {
 int currSpeedF = 0, tcdCurrSpeed = 0, currTCDSpeedOld = 0;
 unsigned long lastSpeedUpd = 0, tcdClickNow = 0, tcdInP0now = 0, tcdSpdChgNow = 0;
 int tcdSpeedP0 = 0, tcdSpeedP0Old = 0, remSpdAtP0Start = 0, tcdSpdFake100 = 0;
-int throttleUpSoundThresholdP0 = 20, accelDelays[5] = {0};
+int throttleUpSoundThresholdP0 = 20, throttleUpSoundThreshold = 0, oldThrottlePos = 0;
+bool movieMode = false, lockThrottle = false, doCoast = false, etmr = false, TTP0end = false;
+unsigned long enow = 0;
+unsigned esp_random() { return 4; }
+bool bttfn_connected() { return false; }
+void timeTravel(bool, uint16_t, uint16_t) { tt++; csf |= CSF_TT; }
 bool tcdIsInP0stalled = false, haveThUp = false, doForceDispUpd = false;
 const char *throttleUpSnd = "throttle";
 void play_click() {} void play_throttleup() {}
@@ -234,6 +247,21 @@ int main() {
     assert(sounds[sounds.size()-2] == "/poweron.mp3" && sounds.back() == "/brakeon.mp3");
     now += 1; processCRSFLocalSwitches(2, 3);
     now += 50; processCRSFLocalSwitches(2, 3); assert(sounds.back() == "/brakeoff.mp3");
+    for(char repeat : {'0', '1'}) {
+        settings.stopChirp[0] = repeat;
+        for(bool customOff : {false, true}) {
+            haveBOFFsnd = customOff;
+            processCRSFLocalSwitches(3, 3);
+            now += 51; processCRSFLocalSwitches(3, 3);
+            assert(sounds.back() == "/brakeon.mp3");
+            size_t beforeRelease = sounds.size();
+            processCRSFLocalSwitches(2, 3);
+            now += 51; processCRSFLocalSwitches(2, 3);
+            assert(sounds.size() == beforeRelease + (repeat == '1' || customOff));
+            if(repeat == '1') assert(sounds.back() == "/brakeon.mp3");
+            else if(customOff) assert(sounds.back() == "/brakeoff.mp3");
+        }
+    }
     // Losing validity during a held input cannot emit a release sound.
     processCRSFLocalSwitches(3, 3);
     now += 51; processCRSFLocalSwitches(3, 3);
@@ -341,6 +369,29 @@ int main() {
     }
     // Execute normal prop display/sends and P0 from the actual main loop.
     opModePropCRSF = crsfStarted = true; csf = 0; offDisplayTimer = false;
+    autoThrottle = false;
+    for(bool movie : {false, true}) {
+        movieMode = movie;
+        unsigned long duration = 0;
+        for(char fast : {'0', '1'}) {
+            settings.fastAccel[0] = fast;
+            csf = 0; currSpeedF = 0; throttlePos = 100; lastSpeedUpd = now; packets.clear();
+            unsigned long start = now;
+            while(!(csf & CSF_TT) && now - start < 30000) { now++; applyThrottle(); }
+            assert((csf & CSF_TT) && currSpeedF == 880 && packets.size() == 88);
+            for(int mph = 1; mph <= 88; mph++) assert(packets[mph - 1].speed == mph);
+            if(fast == '0') duration = now - start;
+            else assert(2 * (now - start) == duration);
+            csf = 0; currSpeedF = 300; throttlePos = -100; now += 100; applyThrottle();
+            assert(currSpeedF == 298);
+            doCoast = true; throttlePos = 0; now += 100; applyThrottle();
+            assert(currSpeedF == 297);
+            doCoast = false;
+            csf = CSF_TT | CSF_INTP0; now += 100; applyThrottle();
+            assert(currSpeedF == 298);
+        }
+    }
+    csf = 0;
     currSpeedF = 123; throttlePos = 1; packets.clear();
     normalProgress(110);
     assert(remdisplay.visible == "123" && packets.back().speed == 12);
@@ -416,12 +467,15 @@ if __name__ == '__main__':
              'buttonPackActionLongPress', 'butPackKeyPressed', 'butPackKeyPressStop',
              'butPackKeyLongPressed', 'butPackKeyLongPressStop',
              'powKeyPressed', 'powKeyLongPressStop', 'brakeKeyPressed', 'brakeKeyLongPressStop',
-             'processCRSFLocalSwitches', 'crsfLocalActionsEnabled', 'serviceCRSF',
+             'playBrakeSound', 'processCRSFLocalSwitches', 'crsfLocalActionsEnabled', 'serviceCRSF',
              'queueCRSFLocalSwitches', 'queueCRSFTimeTravelSound', 'crsfTimeTravelSoundPending', 'crsfTimeTravelSoundPlaying', 'crsfPropSpeed', 'myloop', 'mydelay',
              'crsf_standalone_keepalive', 'crsf_handle_bttfn_update',
              'bttfn_remote_send_combined', 'crsfTelemetryOwnsDisplay', 'showNormalSpeed']
-    production = '\n\n'.join(function(source, name) for name in names)
+    curve_end = source.index('};', source.index('static const int16_t coastCurve')) + 2
+    production = source[source.index('#define P1_DUR'):curve_end]
+    production += '\n' + '\n\n'.join(function(source, name) for name in names)
     for name, marker in [('normalProgress', 'if(currSpeedF != sbf)'),
+                         ('applyThrottle', 'if((!(csf & CSF_OFF)) && ((!(csf & CSF_TT)) || (csf & CSF_INTP0)))'),
                          ('fakeOffSpeed', 'if((csf & CSF_OFF) && (!(csf & CSF_CALIBMD)) && !offDisplayTimer)'),
                          ('followP0', 'if(csf & CSF_TCDINP0)')]:
         body = block(main_loop, main_loop.index(marker))
